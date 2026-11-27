@@ -14,7 +14,9 @@ Everything runs on serverless AWS services: no servers or vector database cluste
 
 | Layer | Service | Role in this app |
 | --- | --- | --- |
-| Frontend | Static `frontend/index.html` | Sign-in, upload, document list, chat. Served locally on port 8080 (or from S3 + CloudFront) |
+| DNS | Amazon Route 53 | Resolves the app's domain (for example `app.example.com`) to CloudFront |
+| Content delivery | Amazon CloudFront | Serves the frontend over HTTPS from edge locations; reads the S3 site bucket through Origin Access Control (OAC) |
+| Frontend hosting | Amazon S3 site bucket (private) | Holds `index.html`: sign-in, upload, document list, chat. For local development the same file runs on `localhost:8080` |
 | Authentication | Amazon Cognito user pool | Signs users in and issues JWTs; the `admins` group grants upload rights |
 | API | Amazon API Gateway (REST), stage `demo` | Exposes `/upload-url`, `/docs`, `/search`; a Cognito authorizer rejects requests without a valid token |
 | Backend | AWS Lambda (Python) | `intelligent-docs-search`, `intelligent-docs-list`, `intelligent-docs-upload`, `intelligent-docs-ingest` (see below) |
@@ -38,19 +40,21 @@ Everything runs on serverless AWS services: no servers or vector database cluste
 
 ![Upload and indexing flow](docs/architecture/upload-flow.png)
 
-1. **Sign in.** The browser redirects to the Cognito hosted login page. After a successful login, Cognito redirects back with an `id_token` (JWT), which the page keeps in `sessionStorage`.
-2. **Request an upload URL.** The page calls `POST /upload-url` with the token in the `Authorization` header. API Gateway's Cognito authorizer verifies the token before anything else runs.
-3. **Admin check and presigned URL.** `intelligent-docs-upload` confirms the caller is in the `admins` group and returns a presigned S3 URL valid for 5 minutes.
-4. **Upload.** The browser PUTs the PDF straight to S3 using that URL. The file never passes through API Gateway or Lambda.
-5. **Trigger.** S3 sends an `ObjectCreated` event to the `intelligent-docs-ingest` Lambda.
-6. **Chunk and embed.** `intelligent-docs-ingest` extracts the text page by page, splits it into overlapping chunks, and embeds each chunk with Titan Embeddings V2.
-7. **Store.** `intelligent-docs-ingest` removes any older vectors for the same file, then writes the new ones to the S3 Vectors index with `PutVectors`.
-8. **Poll.** The browser can't see steps 5–7 happen, so it calls `GET /docs` every 5 seconds (up to 60 seconds).
-9. **Confirm.** Once `intelligent-docs-list` returns the file name, the page shows **Indexed**.
+1. **DNS lookup.** Route 53 resolves the app's domain to the CloudFront distribution.
+2. **Load the app.** CloudFront returns `index.html` from the private S3 site bucket (cached at the edge).
+3. **Sign in.** The browser redirects to the Cognito hosted login page. After a successful login, Cognito redirects back with an `id_token` (JWT), which the page keeps in `sessionStorage`.
+4. **Request an upload URL.** The page calls `POST /upload-url` with the token in the `Authorization` header. API Gateway's Cognito authorizer verifies the token before anything else runs.
+5. **Admin check and presigned URL.** `intelligent-docs-upload` confirms the caller is in the `admins` group and returns a presigned S3 URL valid for 5 minutes.
+6. **Upload.** The browser PUTs the PDF straight to S3 using that URL. The file never passes through API Gateway or Lambda.
+7. **Trigger.** S3 sends an `ObjectCreated` event to the `intelligent-docs-ingest` Lambda.
+8. **Chunk and embed.** `intelligent-docs-ingest` extracts the text page by page, splits it into overlapping chunks, and embeds each chunk with Titan Embeddings V2.
+9. **Store.** `intelligent-docs-ingest` removes any older vectors for the same file, then writes the new ones to the S3 Vectors index with `PutVectors`.
+10. **Poll.** The browser can't see steps 7–9 happen, so it calls `GET /docs` every 5 seconds (up to 60 seconds).
+11. **Confirm.** Once `intelligent-docs-list` returns the file name, the page shows **Indexed**.
 
 ### Employee user: query flow
 
-This is the end-to-end path for an employee asking a question when the app is deployed behind a domain name, with the frontend hosted on S3 and CloudFront. (When you run locally, steps 1 and 2 are replaced by `python -m http.server` on `localhost:8080`.)
+This is the end-to-end path for an employee asking a question, grouped the way the services are organized. (When you run the frontend locally, steps 1 and 2 are replaced by `python -m http.server` on `localhost:8080`.)
 
 ![Employee user query flow](docs/architecture/employee-query-flow.png)
 
@@ -66,16 +70,55 @@ The `intelligent-docs-ingest` and `intelligent-docs-upload` Lambdas aren't invol
 
 ![Question answering flow](docs/architecture/search-flow.png)
 
-1. **Sign in** as above (any user, admin or employee).
-2. **Ask.** The page sends `POST /search` with `{"question": "..."}` and the token.
-3. **Verify.** The Cognito authorizer validates the JWT.
-4. **Invoke.** API Gateway calls the `intelligent-docs-search` Lambda.
-5. **Embed the question** with the same Titan model used for the documents.
-6. **Retrieve** the 15 most similar chunks from S3 Vectors (`QueryVectors`).
-7. **Generate.** The chunks and the question go to Claude, which writes a direct answer and cites a page.
-8. **Respond.** The answer and its sources (document and page) are shown in the chat.
+1. **DNS lookup** through Route 53.
+2. **Load the app** from CloudFront (S3 site bucket origin).
+3. **Sign in** as above (any user, admin or employee).
+4. **Ask.** The page sends `POST /search` with `{"question": "..."}` and the token.
+5. **Verify.** The Cognito authorizer validates the JWT.
+6. **Invoke.** API Gateway calls the `intelligent-docs-search` Lambda.
+7. **Embed the question** with the same Titan model used for the documents.
+8. **Retrieve** the 15 most similar chunks from S3 Vectors (`QueryVectors`).
+9. **Generate.** The chunks and the question go to Claude, which writes a direct answer and cites a page.
+10. **Respond.** The answer and its sources (document and page) are shown in the chat.
 
 This is classic RAG: every question follows the same retrieve-then-generate path.
+
+### Sign-in and API authorization, step by step
+
+This diagram follows one user from opening the app's URL to a successful API call, and shows where to watch each step in the browser's DevTools (F12). Any API route works the same way; `GET /docs` is used as the example.
+
+![Cognito sign-in and API Gateway Cognito authorizer](docs/architecture/auth-flow.png)
+
+**Load the app: Route 53 and CloudFront**
+
+| Step | What happens | Where to see it in DevTools |
+| --- | --- | --- |
+| 1 | Route 53 resolves the app's domain to the CloudFront distribution | Not shown as a request; `nslookup app.example.com` in a terminal shows the CloudFront addresses |
+| 2 | The browser requests `https://app.example.com/`; CloudFront returns `index.html`, fetching it from the private S3 site bucket through OAC when it isn't cached | **Network**: the first row (type **document**). Response headers `x-cache` (`Hit from cloudfront` or `Miss from cloudfront`), `via` and `x-amz-cf-pop` show CloudFront served it |
+
+**Authentication: Cognito signs the user in**
+
+| Step | What happens | Where to see it in DevTools |
+| --- | --- | --- |
+| 3 | The page's **Sign In** button sends the browser to Cognito's hosted login page (`/login?response_type=token&redirect_uri=...`). The app itself never sees the password | **Network**, with **Preserve log** ticked: a request to `...amazoncognito.com/login` |
+| 4 | The user submits email and password on the Cognito page | Same request list: the POST to Cognito |
+| 5 | Cognito redirects back to the app with the tokens in the URL fragment: `/#id_token=...&access_token=...` | The Cognito response with status **302**; its **location** response header holds the tokens |
+| 6 | `initAuth()` stores the tokens in `sessionStorage`, removes them from the address bar, and shows the app | **Application** → Session storage → `id_token`, `access_token`. In the **Console**, `parseJwt(sessionStorage.getItem("id_token"))` shows `email`, `cognito:groups`, `iss`, `aud`, `exp` |
+
+The fragment (`#...`) is never sent to the web server and is cleared within milliseconds, which is why you won't see the token in the address bar or in CloudFront (or `http.server`) logs.
+
+**Authorization at the API: the Cognito authorizer**
+
+| Step | What happens | Where to see it in DevTools |
+| --- | --- | --- |
+| 7 | The browser sends a CORS preflight (`OPTIONS`) because the request goes to another origin with an `Authorization` header | **Network**: a `docs` row of type **preflight** |
+| 8 | The real request goes out with the id_token in the `Authorization` header | The second `docs` row (type **fetch**) → **Headers** → Request Headers → `authorization` |
+| 9 | API Gateway fetches Cognito's public signing keys (JWKS) and caches them | Not visible in the browser; it happens inside AWS |
+| 10 | The authorizer checks the token's signature, expiry (`exp`), issuer (`iss`) and audience (`aud`). If any check fails it returns **401** and no Lambda runs | **Status** column: 200 means the token was accepted, 401 means it was missing, invalid or expired |
+| 11 | API Gateway invokes the Lambda and passes the verified claims in `event["requestContext"]["authorizer"]["claims"]` | Not visible in the browser; add `print(json.dumps(event))` to the Lambda to see it in CloudWatch |
+| 12–13 | The Lambda's JSON goes back through API Gateway to the page | **Response** tab shows the JSON. The `x-amzn-requestid` response header identifies this call in API Gateway and CloudWatch logs |
+
+To see the authorizer's own decision, enable CloudWatch execution logs on the `demo` stage (Stages → demo → Logs and tracing). You can also test it directly: API Gateway → Authorizers → select the Cognito authorizer → **Test**, and paste a token.
 
 ### Authentication and authorization
 
@@ -102,6 +145,7 @@ This is classic RAG: every question follows the same retrieve-then-generate path
 | Auth | Amazon Cognito user pool, hosted login, `admins` group |
 | API | API Gateway REST API, Lambda proxy integration, stage `demo` |
 | Frontend | Single HTML file, vanilla JavaScript |
+| Hosting | S3 (private) + CloudFront with OAC, ACM certificate, Route 53 alias record |
 
 ## Project structure
 
@@ -153,15 +197,16 @@ The steps below use the AWS console with CLI commands where they are quicker. Re
 - An AWS account and the AWS CLI configured for `us-west-2`
 - Python 3 and pip
 - Bedrock access to Titan Text Embeddings V2 and at least one Claude model (check with the test command in step 6)
+- For a custom domain: a Route 53 hosted zone for it (optional; without one, use the CloudFront default domain)
 
 ### 1. S3 bucket for documents
 
-Create a bucket (for example `kg-intelligent-docs-app`) and add a CORS rule so the browser can upload directly:
+Create a bucket (for example `kg-intelligent-docs-app`) and add a CORS rule so the browser can upload directly. List every origin the app is served from: localhost for development and your domain (or CloudFront domain) once it is hosted:
 
 ```json
 [
   {
-    "AllowedOrigins": ["http://localhost:8080"],
+    "AllowedOrigins": ["http://localhost:8080", "https://app.example.com"],
     "AllowedMethods": ["PUT", "GET"],
     "AllowedHeaders": ["*"],
     "ExposeHeaders": ["ETag"],
@@ -264,13 +309,13 @@ Create a REST API with three resources, each using Lambda proxy integration:
 | `GET /docs` | `intelligent-docs-list` |
 | `POST /search` | `intelligent-docs-search` |
 
-Enable CORS on each resource (origin `http://localhost:8080`, headers `Content-Type,Authorization`), then deploy to a stage named `demo`.
+Enable CORS on each resource (origins `http://localhost:8080` and `https://app.example.com`, or `*`; headers `Content-Type,Authorization`), then deploy to a stage named `demo`. The Lambdas already return `Access-Control-Allow-Origin: *` on their responses.
 
 ### 9. Cognito
 
 1. Create a user pool with email sign-in and a domain for the hosted login page.
 2. Create an app client (public, no secret) with:
-   - Allowed callback and sign-out URL: `http://localhost:8080/` (exact, with the trailing slash)
+   - Allowed callback and sign-out URLs: `http://localhost:8080/` and `https://app.example.com/` (exact, with the trailing slash)
    - OAuth grant type: **Implicit grant**
    - Scopes: `openid`, `email`, `profile`
    - Identity provider: Cognito user pool
@@ -290,9 +335,9 @@ aws cognito-idp admin-add-user-to-group --user-pool-id <pool-id> \
 
 In API Gateway, create a Cognito authorizer for the user pool with token source `Authorization`. Set it as the authorization on all three methods, then **redeploy** to `demo`.
 
-### 11. Configure and run the frontend
+### 11. Configure the frontend and test it locally
 
-Set `API_BASE` and `COGNITO` in `frontend/index.html`, then serve it:
+Set `API_BASE` and `COGNITO` in `frontend/index.html`. The Cognito redirect URL is computed from the page's own address, so the same file works on localhost and on your domain. Test it locally first:
 
 ```bash
 python -m http.server 8080 --bind 127.0.0.1 --directory frontend/
@@ -300,9 +345,80 @@ python -m http.server 8080 --bind 127.0.0.1 --directory frontend/
 
 Open `http://localhost:8080/`. Use a real HTTP origin rather than opening the file directly, because Cognito can only redirect back to a registered URL.
 
+### 12. HTTPS certificate (custom domain only)
+
+In **AWS Certificate Manager in `us-east-1`** (CloudFront only uses certificates from that region), request a public certificate for `app.example.com`, choose DNS validation, and click **Create records in Route 53**. Wait for the status to become **Issued**.
+
+### 13. S3 site bucket
+
+Create a second bucket for the frontend (for example `kg-intelligent-docs-site`) with **Block all public access** left on, then upload the page:
+
+```bash
+aws s3 cp frontend/index.html s3://kg-intelligent-docs-site/index.html --content-type text/html
+```
+
+The bucket stays private; only CloudFront reads it.
+
+### 14. CloudFront distribution
+
+Create a distribution with:
+
+- **Origin:** the site bucket's REST endpoint (`kg-intelligent-docs-site.s3.us-west-2.amazonaws.com`), not the website endpoint
+- **Origin access:** Origin access control settings → create a new OAC
+- **Viewer protocol policy:** Redirect HTTP to HTTPS
+- **Default root object:** `index.html`
+- **Alternate domain name (CNAME):** `app.example.com`, with the certificate from step 12 (skip both if you have no custom domain)
+
+After creating it, copy the bucket policy CloudFront offers and add it to the site bucket. It looks like this:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowCloudFrontServicePrincipalReadOnly",
+      "Effect": "Allow",
+      "Principal": { "Service": "cloudfront.amazonaws.com" },
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::kg-intelligent-docs-site/*",
+      "Condition": {
+        "StringEquals": {
+          "AWS:SourceArn": "arn:aws:cloudfront::<account-id>:distribution/<distribution-id>"
+        }
+      }
+    }
+  ]
+}
+```
+
+### 15. Route 53 record (custom domain only)
+
+In the hosted zone, create an **A** record (and an **AAAA** record for IPv6) named `app`, type **Alias**, target **Alias to CloudFront distribution**, and pick your distribution.
+
+### 16. Allow the new origin everywhere
+
+Replace `app.example.com` with your domain, or with the distribution's `dxxxxxxxx.cloudfront.net` domain if you skipped steps 12 and 15:
+
+| Where | Add |
+| --- | --- |
+| Cognito app client → Login pages | Callback and sign-out URL `https://app.example.com/` |
+| Documents bucket → CORS | `https://app.example.com` in `AllowedOrigins` |
+| API Gateway → each resource → CORS | The origin (or `*`), then **redeploy** to `demo` |
+
+Then open `https://app.example.com/` and sign in.
+
+### 17. Publishing frontend changes
+
+CloudFront caches `index.html`, so upload the new file and invalidate the cache:
+
+```bash
+aws s3 cp frontend/index.html s3://kg-intelligent-docs-site/index.html --content-type text/html
+aws cloudfront create-invalidation --distribution-id <distribution-id> --paths "/*"
+```
+
 ## Usage
 
-1. Sign in as an admin. The navbar shows **Admin** and your email.
+1. Open `https://app.example.com/` (or `http://localhost:8080/` locally) and sign in as an admin. The navbar shows **Admin** and your email.
 2. On the **Upload** tab, drop one or more PDFs (try the files in `sample-docs/`). Each shows Uploading, Processing, then **Indexed**.
 3. Open the **Documents** tab to see each file with its chunk and page counts.
 4. Ask a question in the chat, for example "How many days can I work from home?". The answer cites a page.
@@ -314,7 +430,11 @@ To inspect what was stored, run `python view_vectors.py` (all chunks), `--doc WF
 
 | Symptom | Cause and fix |
 | --- | --- |
-| Cognito page shows **Invalid request** | App client mismatch. Check the callback URL matches exactly (including the trailing slash), Implicit grant is on, the three scopes are selected, and a managed login style is assigned |
+| Cognito page shows **Invalid request** | App client mismatch. Check the callback URL matches exactly (including the trailing slash and `https://` on the hosted domain), Implicit grant is on, the three scopes are selected, and a managed login style is assigned |
+| CloudFront returns an XML **AccessDenied** page | The site bucket policy doesn't allow this distribution (step 14), the origin uses the S3 website endpoint instead of the REST endpoint, or **Default root object** isn't `index.html` |
+| Certificate doesn't appear in the CloudFront certificate list | It was requested outside `us-east-1`, or it isn't **Issued** yet |
+| Domain doesn't resolve | The Route 53 alias record is missing, or the domain's name servers don't point at the hosted zone |
+| Old version of the page after an update | CloudFront is serving the cached copy. Create an invalidation for `/*` (step 17) |
 | "This URL doesn't exist on the authorization server" after entering the password | The user is in **Force change password** status. Set a permanent password with `admin-set-user-password --permanent` |
 | No invitation email | Check spam (sender `no-reply@verificationemail.com`), or skip email and set the password from the CLI |
 | Upload shows **Failed**, S3 returns `SignatureDoesNotMatch` | The presigned URL must be SigV4 and signed with `ContentType: application/pdf`, and the browser must send the same `Content-Type`. Both are set in this repo's code |
@@ -323,7 +443,7 @@ To inspect what was stored, run `python view_vectors.py` (all chunks), `--doc WF
 | Logs say the model "is not available for this account" | Your account lacks access to that model. Test other profiles or request access in the Bedrock console |
 | API calls return **401** | The token is missing or expired (tokens last about an hour). Sign in again |
 | API calls return **403** on upload | The user isn't in the `admins` group, or signed in before being added. Sign out and back in |
-| Browser shows a CORS error | Enable CORS on the API resource and redeploy, or add the S3 bucket CORS rule from step 1 |
+| Browser shows a CORS error | The page's origin isn't allowed. Add it to the API Gateway CORS settings and redeploy, and to the documents bucket CORS rule (step 16) |
 | Document list is empty but uploads worked | The `intelligent-docs-list` Lambda returns an empty list on any error. Check its CloudWatch logs for `Error:` |
 
 Failed S3-triggered runs are retried automatically twice, so the same error can appear three times in the ingest logs for one upload.
@@ -340,13 +460,15 @@ Failed S3-triggered runs are retried automatically twice, so the same error can 
 
 Delete resources in this order to avoid dependency errors:
 
-1. Empty and delete the documents bucket
-2. Delete the vector index, then the vector bucket
-3. Delete the four Lambda functions and the pypdf layer
-4. Delete the API Gateway API
-5. Delete the Cognito user pool (and its domain)
-6. Delete the IAM role
-7. Delete the Lambda log groups in CloudWatch (`/aws/lambda/...`)
+1. Disable the CloudFront distribution, wait for it to deploy, then delete it and its OAC
+2. Delete the Route 53 alias records and the ACM certificate (in `us-east-1`)
+3. Empty and delete the site bucket and the documents bucket
+4. Delete the vector index, then the vector bucket
+5. Delete the four Lambda functions and the pypdf layer
+6. Delete the API Gateway API
+7. Delete the Cognito user pool (and its domain)
+8. Delete the IAM role
+9. Delete the Lambda log groups in CloudWatch (`/aws/lambda/...`)
 
 ## Editing the diagrams
 
