@@ -2,6 +2,7 @@ from rank_bm25 import BM25Okapi
 import re
 from nltk.stem import PorterStemmer
 
+
 stemmer = PorterStemmer()
 
 def preprocess(doc):
