@@ -105,6 +105,10 @@ This diagram follows one user from opening the app's URL to a successful API cal
 | 5 | Cognito redirects back to the app with the tokens in the URL fragment: `/#id_token=...&access_token=...` | The Cognito response with status **302**; its **location** response header holds the tokens |
 | 6 | `initAuth()` stores the tokens in `sessionStorage`, removes them from the address bar, and shows the app | **Application** → Session storage → `id_token`, `access_token`. In the **Console**, `parseJwt(sessionStorage.getItem("id_token"))` shows `email`, `cognito:groups`, `iss`, `aud`, `exp` |
 
+Decoded id_token in the Console (identifiers redacted). `cognito:groups` holds `admins`, `token_use` is `id`, and `exp` is one hour after `iat`:
+
+<img src="docs/images/devtools-id-token.png" alt="parseJwt output in the DevTools Console with personal identifiers redacted" width="600">
+
 The fragment (`#...`) is never sent to the web server and is cleared within milliseconds, which is why you won't see the token in the address bar or in CloudFront (or `http.server`) logs.
 
 **Authorization at the API: the Cognito authorizer**
@@ -425,6 +429,73 @@ aws cloudfront create-invalidation --distribution-id <distribution-id> --paths "
 5. Sign in as an employee to check that the Upload tab is hidden and that questions still work.
 
 To inspect what was stored, run `python view_vectors.py` (all chunks), `--doc WFH_Policy.pdf` (one file), or `--query "your question"` (nearest chunks with distances).
+
+## Proof of execution: DevTools deep dive
+
+Screenshots from a real run of the deployed app at `https://hr.kirangunturu.com/`, captured in Chrome DevTools (F12). Account-specific identifiers (API Gateway ID, user IDs, email, client and pool IDs) are redacted. The step numbers refer to the diagrams above.
+
+### 1. Sign-in page and Cognito hosted login
+
+The app's own sign-in screen (left) only links to Cognito. Credentials are entered on Cognito's hosted login page (right), so the app never sees the password.
+
+| App sign-in screen (`index.html`) | Cognito hosted login page |
+| --- | --- |
+| <img src="docs/images/devtools/01-app-sign-in.png" alt="HR Policy Assistant sign-in screen" width="380"> | <img src="docs/images/devtools/02-cognito-login.png" alt="Amazon Cognito hosted login page" width="380"> |
+
+### 2. Page served by CloudFront from S3
+
+<img src="docs/images/devtools/03-cloudfront-document.png" alt="Network tab: document request for hr.kirangunturu.com with CloudFront response headers" width="650">
+
+**Network** tab → the `hr.kirangunturu.com` document row → **Headers**:
+
+| Header | Value | What it proves |
+| --- | --- | --- |
+| Request URL | `https://hr.kirangunturu.com/` | Route 53 resolved the custom domain, and HTTPS works with the ACM certificate |
+| Remote Address | `[2600:9000:...]:443` | Connected to a CloudFront edge over IPv6 (the AAAA alias record) |
+| Status Code | `304 Not Modified` | The browser's cached copy was still current (matched by `Etag`) |
+| `Via` | `... .cloudfront.net (CloudFront)` | The response passed through CloudFront |
+| `X-Cache` | `Hit from cloudfront` | Served from the edge cache without going back to S3 |
+| `X-Amz-Cf-Pop` | `ATL58-P4` | Edge location in Atlanta, nearest to the user |
+| `Age` | `370` | Seconds the copy has been cached at the edge |
+| `Server` | `AmazonS3` | The origin behind CloudFront is the S3 site bucket |
+| `Last-Modified` | upload time of `index.html` | The exact file version being served |
+
+### 3. Decoded id_token
+
+<img src="docs/images/devtools-id-token.png" alt="parseJwt output in the DevTools Console with identifiers redacted" width="600">
+
+**Console**: `parseJwt(sessionStorage.getItem("id_token"))`. The token carries `cognito:groups: ['admins']` (used for the upload check), `token_use: "id"` (the token type the API expects), `amr: ['pwd']` (password sign-in), and `exp` exactly 3,600 seconds after `iat` (one-hour lifetime).
+
+### 4. Uploading a document, end to end
+
+<img src="docs/images/devtools/04-upload-network.png" alt="Network tab: full request sequence for uploading Leave_Policy.pdf" width="700">
+
+Every request for one upload of `Leave_Policy.pdf`, in order:
+
+| Row | Type | Upload-flow step | What happened |
+| --- | --- | --- | --- |
+| `hr.kirangunturu.com` | document (304) | 1–2 | Page loaded through Route 53 and CloudFront |
+| `css2?...`, `UcC73...` | stylesheet, font | none | Google Fonts, from the browser's memory cache |
+| `upload-url` | preflight | before 4 | CORS check: API Gateway allowed the cross-origin POST |
+| `upload-url` | fetch (834 ms) | 4–5 | `POST /upload-url` with the token; `intelligent-docs-upload` checked `admins` and returned the presigned URL |
+| `Leave_Policy.pdf?X-Amz-Algorithm=AWS4-HMAC...` | preflight | before 6 | CORS check on the S3 documents bucket |
+| `Leave_Policy.pdf?...` | fetch (164 ms) | 6 | PDF uploaded straight to S3 with the SigV4 presigned URL |
+| *(not in the browser)* | | 7–9 | S3 event → `intelligent-docs-ingest` → Titan embeddings → S3 Vectors |
+| `docs` | preflight + fetch | 10–11 | `GET /docs` found the file on the first poll, so the page showed **Indexed** |
+
+The **Initiator** column ties each call to the code: `(index):388` is the `fetch` inside `apiFetch()` (API calls carrying the token), and `(index):492` is the direct S3 PUT in `uploadFile()`, which needs no token because the presigned URL is the permission.
+
+### 5. CORS preflight for the upload API
+
+<img src="docs/images/devtools/05-upload-url-preflight.png" alt="OPTIONS preflight for /upload-url with CORS response headers" width="650">
+
+The browser asks API Gateway whether `https://hr.kirangunturu.com` may send a POST with `Authorization` and `Content-Type` headers. API Gateway answers directly (no Lambda runs) with `Access-Control-Allow-Origin: *` and an `Access-Control-Allow-Headers` list that includes both headers, so the real request is allowed. The preflight itself carries no token, which is why the `OPTIONS` methods must not use the Cognito authorizer. `POST` doesn't need to appear in `Access-Control-Allow-Methods` because browsers treat GET, HEAD and POST as simple methods.
+
+### 6. CORS preflight for the document list
+
+<img src="docs/images/devtools/06-docs-preflight.png" alt="OPTIONS preflight for /docs showing Origin and Access-Control-Request headers" width="650">
+
+The request headers show exactly what the browser asked for: `Origin: https://hr.kirangunturu.com`, `Access-Control-Request-Method: GET` and `Access-Control-Request-Headers: authorization`. A GET normally needs no preflight; the `Authorization` header is what triggers it. The `Date` header is seven seconds after the upload preflight: the page's 5-second wait after the S3 upload, then the first poll. The footer shows the whole upload took **9 requests and 3.2 kB** of page traffic; the PDF itself went directly to S3.
 
 ## Troubleshooting
 
