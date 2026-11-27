@@ -17,7 +17,7 @@ Everything runs on serverless AWS services: no servers or vector database cluste
 | Frontend | Static `frontend/index.html` | Sign-in, upload, document list, chat. Served locally on port 8080 (or from S3 + CloudFront) |
 | Authentication | Amazon Cognito user pool | Signs users in and issues JWTs; the `admins` group grants upload rights |
 | API | Amazon API Gateway (REST), stage `demo` | Exposes `/upload-url`, `/docs`, `/search`; a Cognito authorizer rejects requests without a valid token |
-| Backend | AWS Lambda (Python) | `upload_url`, `docs`, `search`, `ingest` (see below) |
+| Backend | AWS Lambda (Python) | `intelligent-docs-search`, `intelligent-docs-list`, `intelligent-docs-upload`, `intelligent-docs-ingest` (see below) |
 | Document storage | Amazon S3 | Stores uploaded PDFs under `docs/` |
 | Embeddings | Amazon Bedrock, Titan Text Embeddings V2 | 512-dimension, normalized vectors for chunks and questions |
 | Vector store | Amazon S3 Vectors | One index holding every chunk's vector plus metadata (text, document, page) |
@@ -25,12 +25,12 @@ Everything runs on serverless AWS services: no servers or vector database cluste
 
 ### Lambda functions
 
-| Function | Trigger | What it does |
-| --- | --- | --- |
-| `upload_url` | `POST /upload-url` | Checks the caller is in `admins`, returns a 5-minute presigned S3 PUT URL for `docs/<filename>` |
-| `ingest` | S3 `ObjectCreated` / `ObjectRemoved` on `docs/*.pdf` | Extracts text with `pypdf`, splits it into overlapping word chunks, embeds each chunk, writes vectors (or deletes them when the PDF is removed) |
-| `docs` | `GET /docs` | Lists the vectors in the index and groups them into documents with chunk and page counts |
-| `search` | `POST /search` | Embeds the question, retrieves the top matching chunks, asks Claude for an answer, returns the answer and its sources |
+| Lambda function | Code folder | Trigger | What it does |
+| --- | --- | --- | --- |
+| `intelligent-docs-upload` | `backend/upload_url` | `POST /upload-url` | Checks the caller is in `admins`, returns a 5-minute presigned S3 PUT URL for `docs/<filename>` |
+| `intelligent-docs-ingest` | `backend/ingest` | S3 `ObjectCreated` / `ObjectRemoved` on `docs/*.pdf` | Extracts text with `pypdf`, splits it into overlapping word chunks, embeds each chunk, writes vectors (or deletes them when the PDF is removed) |
+| `intelligent-docs-list` | `backend/docs` | `GET /docs` | Lists the vectors in the index and groups them into documents with chunk and page counts |
+| `intelligent-docs-search` | `backend/search` | `POST /search` | Embeds the question, retrieves the top matching chunks, asks Claude for an answer, returns the answer and its sources |
 
 ## How it works
 
@@ -40,13 +40,13 @@ Everything runs on serverless AWS services: no servers or vector database cluste
 
 1. **Sign in.** The browser redirects to the Cognito hosted login page. After a successful login, Cognito redirects back with an `id_token` (JWT), which the page keeps in `sessionStorage`.
 2. **Request an upload URL.** The page calls `POST /upload-url` with the token in the `Authorization` header. API Gateway's Cognito authorizer verifies the token before anything else runs.
-3. **Admin check and presigned URL.** `upload_url` confirms the caller is in the `admins` group and returns a presigned S3 URL valid for 5 minutes.
+3. **Admin check and presigned URL.** `intelligent-docs-upload` confirms the caller is in the `admins` group and returns a presigned S3 URL valid for 5 minutes.
 4. **Upload.** The browser PUTs the PDF straight to S3 using that URL. The file never passes through API Gateway or Lambda.
-5. **Trigger.** S3 sends an `ObjectCreated` event to the `ingest` Lambda.
-6. **Chunk and embed.** `ingest` extracts the text page by page, splits it into overlapping chunks, and embeds each chunk with Titan Embeddings V2.
-7. **Store.** `ingest` removes any older vectors for the same file, then writes the new ones to the S3 Vectors index with `PutVectors`.
+5. **Trigger.** S3 sends an `ObjectCreated` event to the `intelligent-docs-ingest` Lambda.
+6. **Chunk and embed.** `intelligent-docs-ingest` extracts the text page by page, splits it into overlapping chunks, and embeds each chunk with Titan Embeddings V2.
+7. **Store.** `intelligent-docs-ingest` removes any older vectors for the same file, then writes the new ones to the S3 Vectors index with `PutVectors`.
 8. **Poll.** The browser can't see steps 5–7 happen, so it calls `GET /docs` every 5 seconds (up to 60 seconds).
-9. **Confirm.** Once `docs` returns the file name, the page shows **Indexed**.
+9. **Confirm.** Once `intelligent-docs-list` returns the file name, the page shows **Indexed**.
 
 ### Employee user: query flow
 
@@ -56,11 +56,11 @@ This is the end-to-end path for an employee asking a question when the app is de
 
 1. **DNS request.** The browser resolves the app's domain name through Route 53.
 2. **Web request.** CloudFront serves `index.html` from the S3 frontend bucket. The employee then signs in through Cognito, which returns a JWT.
-3. **Query API request.** The page sends the question to API Gateway with the JWT. The Cognito authorizer verifies the token, then API Gateway invokes the `search` Lambda and later returns its answer to the browser.
-4. **Retrieve.** The `search` Lambda creates an embedding of the question with Titan, searches the S3 Vectors index, and gets the most relevant chunks.
+3. **Query API request.** The page sends the question to API Gateway with the JWT. The Cognito authorizer verifies the token, then API Gateway invokes the `intelligent-docs-search` Lambda and later returns its answer to the browser.
+4. **Retrieve.** The `intelligent-docs-search` Lambda creates an embedding of the question with Titan, searches the S3 Vectors index, and gets the most relevant chunks.
 5. **Generate.** The Lambda sends the system prompt, the retrieved chunks as context, and the question to Claude on Bedrock, and returns Claude's answer with its sources.
 
-The `ingest` and `upload_url` Lambdas aren't involved here; they run only when an admin adds documents. Employees can also open the Documents tab, which calls the `docs` Lambda.
+The `intelligent-docs-ingest` and `intelligent-docs-upload` Lambdas aren't involved here; they run only when an admin adds documents. Employees can also open the Documents tab, which calls the `intelligent-docs-list` Lambda.
 
 ### Asking a question: detailed request path
 
@@ -69,7 +69,7 @@ The `ingest` and `upload_url` Lambdas aren't involved here; they run only when a
 1. **Sign in** as above (any user, admin or employee).
 2. **Ask.** The page sends `POST /search` with `{"question": "..."}` and the token.
 3. **Verify.** The Cognito authorizer validates the JWT.
-4. **Invoke.** API Gateway calls the `search` Lambda.
+4. **Invoke.** API Gateway calls the `intelligent-docs-search` Lambda.
 5. **Embed the question** with the same Titan model used for the documents.
 6. **Retrieve** the 15 most similar chunks from S3 Vectors (`QueryVectors`).
 7. **Generate.** The chunks and the question go to Claude, which writes a direct answer and cites a page.
@@ -83,7 +83,7 @@ This is classic RAG: every question follows the same retrieve-then-generate path
 | --- | --- |
 | Cognito | Who you are: email and password, issues the JWT |
 | API Gateway Cognito authorizer | Every API call carries a valid, unexpired token from this user pool. It does not check groups |
-| `upload_url` Lambda | Only members of the `admins` group can get upload URLs (the real admin check) |
+| `intelligent-docs-upload` Lambda | Only members of the `admins` group can get upload URLs (the real admin check) |
 | Frontend | Hides the Upload tab from non-admins. Convenience only, not security |
 | IAM | The Lambda execution role limits what the backend can touch (S3 bucket, vector index, Bedrock) |
 
@@ -125,13 +125,13 @@ view_vectors.py                   inspect stored embeddings from your terminal
 
 | Variable | Used by | Example / default |
 | --- | --- | --- |
-| `DOCS_BUCKET` | `upload_url`, `ingest` | `kg-intelligent-docs-app` |
-| `VECTOR_BUCKET` | `ingest`, `docs`, `search` | `kg-intelligent-docs-vectors` |
-| `VECTOR_INDEX` | `ingest`, `docs`, `search` | `kg-intelligent-docs-hr-policy-index` |
-| `EMBED_MODEL` | `ingest`, `search` | `amazon.titan-embed-text-v2:0` (must be identical in both) |
-| `LLM_MODEL` | `search` | An active Claude inference profile your account can invoke |
-| `TOP_K` | `search` | `15` |
-| `CHUNK_SIZE` / `CHUNK_OVERLAP` | `ingest` | `200` / `20` (words) |
+| `DOCS_BUCKET` | `intelligent-docs-upload`, `intelligent-docs-ingest` | `kg-intelligent-docs-app` |
+| `VECTOR_BUCKET` | `intelligent-docs-ingest`, `intelligent-docs-list`, `intelligent-docs-search` | `kg-intelligent-docs-vectors` |
+| `VECTOR_INDEX` | `intelligent-docs-ingest`, `intelligent-docs-list`, `intelligent-docs-search` | `kg-intelligent-docs-hr-policy-index` |
+| `EMBED_MODEL` | `intelligent-docs-ingest`, `intelligent-docs-search` | `amazon.titan-embed-text-v2:0` (must be identical in both) |
+| `LLM_MODEL` | `intelligent-docs-search` | An active Claude inference profile your account can invoke |
+| `TOP_K` | `intelligent-docs-search` | `15` |
+| `CHUNK_SIZE` / `CHUNK_OVERLAP` | `intelligent-docs-ingest` | `200` / `20` (words) |
 
 ### Frontend (`frontend/index.html`)
 
@@ -231,10 +231,10 @@ Create four Python functions using the role from step 3 and the code in `backend
 
 | Function | Suggested memory / timeout | Layer | Environment variables |
 | --- | --- | --- | --- |
-| ingest | 512 MB / 5 min | pypdf | `DOCS_BUCKET`, `VECTOR_BUCKET`, `VECTOR_INDEX`, `EMBED_MODEL`, `CHUNK_SIZE`, `CHUNK_OVERLAP` |
-| search | 512 MB / 30 s | none | `VECTOR_BUCKET`, `VECTOR_INDEX`, `EMBED_MODEL`, `LLM_MODEL`, `TOP_K` |
-| docs | 256 MB / 30 s | none | `VECTOR_BUCKET`, `VECTOR_INDEX` |
-| upload_url | 128 MB / 10 s | none | `DOCS_BUCKET` |
+| `intelligent-docs-ingest` | 512 MB / 5 min | pypdf | `DOCS_BUCKET`, `VECTOR_BUCKET`, `VECTOR_INDEX`, `EMBED_MODEL`, `CHUNK_SIZE`, `CHUNK_OVERLAP` |
+| `intelligent-docs-search` | 512 MB / 30 s | none | `VECTOR_BUCKET`, `VECTOR_INDEX`, `EMBED_MODEL`, `LLM_MODEL`, `TOP_K` |
+| `intelligent-docs-list` | 256 MB / 30 s | none | `VECTOR_BUCKET`, `VECTOR_INDEX` |
+| `intelligent-docs-upload` | 128 MB / 10 s | none | `DOCS_BUCKET` |
 
 ### 6. Choose the Claude model
 
@@ -252,7 +252,7 @@ Use a profile that replies `OK`. Older models get retired over time, so if answe
 
 ### 7. S3 event trigger
 
-On the documents bucket, add an event notification for **All object create events** and **All object removal events**, prefix `docs/`, suffix `.pdf`, destination the `ingest` Lambda.
+On the documents bucket, add an event notification for **All object create events** and **All object removal events**, prefix `docs/`, suffix `.pdf`, destination the `intelligent-docs-ingest` Lambda.
 
 ### 8. API Gateway
 
@@ -260,9 +260,9 @@ Create a REST API with three resources, each using Lambda proxy integration:
 
 | Method and path | Lambda |
 | --- | --- |
-| `POST /upload-url` | upload_url |
-| `GET /docs` | docs |
-| `POST /search` | search |
+| `POST /upload-url` | `intelligent-docs-upload` |
+| `GET /docs` | `intelligent-docs-list` |
+| `POST /search` | `intelligent-docs-search` |
 
 Enable CORS on each resource (origin `http://localhost:8080`, headers `Content-Type,Authorization`), then deploy to a stage named `demo`.
 
@@ -324,7 +324,7 @@ To inspect what was stored, run `python view_vectors.py` (all chunks), `--doc WF
 | API calls return **401** | The token is missing or expired (tokens last about an hour). Sign in again |
 | API calls return **403** on upload | The user isn't in the `admins` group, or signed in before being added. Sign out and back in |
 | Browser shows a CORS error | Enable CORS on the API resource and redeploy, or add the S3 bucket CORS rule from step 1 |
-| Document list is empty but uploads worked | The `docs` Lambda returns an empty list on any error. Check its CloudWatch logs for `Error:` |
+| Document list is empty but uploads worked | The `intelligent-docs-list` Lambda returns an empty list on any error. Check its CloudWatch logs for `Error:` |
 
 Failed S3-triggered runs are retried automatically twice, so the same error can appear three times in the ingest logs for one upload.
 
@@ -332,8 +332,8 @@ Failed S3-triggered runs are retried automatically twice, so the same error can 
 
 - **Implicit grant is for demos.** Tokens arrive in the URL fragment. For production, use the authorization code flow with PKCE.
 - **Tokens live in `sessionStorage`** and are cleared when the tab closes. Signing out deletes them locally but doesn't revoke them; they stay valid until they expire.
-- **The Upload tab is hidden in the UI only.** The real check is the `admins` test in `upload_url`.
-- **`upload_url` has a fallback** that decodes the token without verifying its signature when authorizer claims are missing. It is only safe while the Cognito authorizer stays attached to `/upload-url`; removing the fallback is recommended.
+- **The Upload tab is hidden in the UI only.** The real check is the `admins` test in `intelligent-docs-upload`.
+- **`intelligent-docs-upload` has a fallback** that decodes the token without verifying its signature when authorizer claims are missing. It is only safe while the Cognito authorizer stays attached to `/upload-url`; removing the fallback is recommended.
 - **Don't commit** `.env`, tokens, or account-specific identifiers. Keep `API_BASE` and the Cognito IDs out of public repositories if you prefer not to expose your endpoints.
 
 ## Cleanup
